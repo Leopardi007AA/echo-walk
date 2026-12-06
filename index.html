@@ -122,14 +122,17 @@ function renderDebug() {
 let ctx = null, master = null;
 
 function ensureAudio() {
-  if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {} // iOS: suona anche col silenzioso
-  const AC = window.AudioContext || window.webkitAudioContext;
-  ctx = new AC();
-  master = ctx.createGain();
-  master.gain.value = CONFIG.masterGain;
-  master.connect(ctx.destination);
-  ctx.resume();
+  try {
+    if (ctx) { if (ctx.state === 'suspended') ctx.resume().catch(logError); return; }
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { logError(e); } // iOS: suona anche col silenzioso
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ctx = new AC();
+    ctx.onstatechange = () => { if (ctx.state !== 'running') logError('AudioContext: ' + ctx.state); };
+    master = ctx.createGain();
+    master.gain.value = CONFIG.masterGain;
+    master.connect(ctx.destination);
+    ctx.resume().catch(logError);
+  } catch (e) { logError(e); }
 }
 
 function noteFreq(baseNote, step01) {
