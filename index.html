@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Echo Walk v0.2</title>
+<title>Echo Walk v0.5</title>
 <style>
   /* Alto contrasto: nero, giallo, bianco */
   html, body { margin:0; height:100%; background:#000; color:#fff; font-family:system-ui,sans-serif; font-size:24px; }
@@ -63,6 +63,9 @@ const CONFIG = {
   maxIntervalMs: 900,    // impulsi piu' lenti (oggetto lontano)
   nearAreaFull: 0.35,    // frazione di fotogramma = "vicinissimo"
   masterGain: 0.8,
+  maxMissingFrames: 6,   // sparisce dopo 6 fotogrammi consecutivi senza rilevazione
+  maxCenterDist: 0.35,   // distanza max normalizzata (0..1) tra centri per associare lo stesso oggetto
+  smoothTimeSec: 0.08,   // costante di tempo (s) per setTargetAtTime su volume, panning e altezza
   // Valori INIZIALI provvisori: C li sostituira' con la sua tabella 3.2
   groups: {
     PERSONE:  { classes:['person'], wave:'triangle', baseNote:'C3', attackMs:80, decayMs:400, lowpass:900,  pulse:'slow'  },
@@ -117,9 +120,11 @@ function renderDebug() {
 }
 
 /* ============================================================
-   Motore audio (Web Audio): stesso motore per camera e Sound Lab
+   Motore audio (Web Audio) con smussamento setTargetAtTime
    ============================================================ */
 let ctx = null, master = null;
+// tiene traccia del canale audio attivo per ogni ID tracciato (o chiave lab)
+const voiceChannels = new Map();
 
 function ensureAudio() {
   try {
@@ -141,51 +146,182 @@ function noteFreq(baseNote, step01) {
   const c = 440 * Math.pow(2, (12 * (oct + 1) - 69) / 12); // frequenza del do di quell'ottava
   let semis;
   if (CONFIG.pentatonic) {
-    const idx = Math.min(4, Math.floor(step01 * 5));
+    const idx = Math.min(4, Math.max(0, Math.floor(step01 * 5)));
     semis = PENTA[idx];
   } else {
-    semis = step01 * 12; // suono libero
+    semis = Math.min(1, Math.max(0, step01)) * 12; // suono libero
   }
   return c * Math.pow(2, semis / 12);
 }
 
-// x: -1..1, near: 0..1, y: 0..1 (1 = in alto nel fotogramma)
-function playPulse(groupName, x, near, y) {
+function setPanX(pan, x, smooth) {
+  const t = ctx.currentTime;
+  const targetX = x * 2;
+  if (pan.positionX) {
+    if (smooth) pan.positionX.setTargetAtTime(targetX, t, CONFIG.smoothTimeSec);
+    else pan.positionX.setValueAtTime(targetX, t);
+    pan.positionY.setValueAtTime(0, t);
+    pan.positionZ.setValueAtTime(-1, t);
+  } else {
+    pan.setPosition(targetX, 0, -1);
+  }
+}
+
+// Aggiorna in modo continuo e smussato un canale gia' attivo (es. quando l'oggetto si muove tra due impulsi)
+function updateVoiceSmooth(voiceKey, x, near, y) {
+  if (!ctx) return;
+  const ch = voiceChannels.get(voiceKey);
+  if (!ch) return;
+  const t = ctx.currentTime;
+  const freq = noteFreq(ch.groupDef.baseNote, y);
+  ch.osc.frequency.setTargetAtTime(freq, t, CONFIG.smoothTimeSec);
+  setPanX(ch.pan, x, true);
+  const peak = 0.12 + 0.88 * near;
+  ch.peak = peak;
+}
+
+// x: -1..1, near: 0..1, y: 0..1 (1 = in alto nel fotogramma); voiceKey opzionale per smussare sul tracciamento
+function playPulse(groupName, x, near, y, voiceKey = null) {
   if (!ctx) return;
   const g = CONFIG.groups[groupName];
+  if (!g) return;
   const t = ctx.currentTime;
+  const freq = noteFreq(g.baseNote, y);
+  const peak = 0.12 + 0.88 * near; // piu' vicino = piu' forte
+  const a = g.attackMs / 1000;
+  const d = g.decayMs / 1000;
+  const tc = CONFIG.smoothTimeSec;
+
+  // Se esiste gia' un canale per questo oggetto tracciato, smussa frequenza, panning e guadagno senza scatto
+  const existing = voiceKey ? voiceChannels.get(voiceKey) : null;
+  if (existing && existing.groupName === groupName && existing.osc && existing.env && existing.pan) {
+    existing.osc.frequency.setTargetAtTime(freq, t, tc);
+    existing.lp.frequency.setTargetAtTime(g.lowpass, t, tc);
+    setPanX(existing.pan, x, true);
+    existing.env.gain.cancelScheduledValues(t);
+    existing.env.gain.setTargetAtTime(peak * 0.5, t, tc);
+    existing.env.gain.setTargetAtTime(0.0001, t + Math.max(tc, a), Math.max(tc, d / 2));
+    return;
+  }
+
   const osc = ctx.createOscillator();
   osc.type = g.wave;
-  osc.frequency.value = noteFreq(g.baseNote, y);
+  osc.frequency.setValueAtTime(freq, t);
 
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.value = g.lowpass;
+  lp.frequency.setValueAtTime(g.lowpass, t);
 
   const env = ctx.createGain();
-  const peak = 0.12 + 0.88 * near;           // piu' vicino = piu' forte
-  const a = g.attackMs / 1000, d = g.decayMs / 1000;
   env.gain.setValueAtTime(0.0001, t);
-  env.gain.linearRampToValueAtTime(peak * 0.5, t + a);
-  env.gain.exponentialRampToValueAtTime(0.0001, t + a + d);
+  env.gain.setTargetAtTime(peak * 0.5, t, tc);
+  env.gain.setTargetAtTime(0.0001, t + Math.max(tc, a), Math.max(tc, d / 2));
 
   const pan = ctx.createPanner();
   pan.panningModel = 'HRTF';
   pan.distanceModel = 'linear';
-  if (pan.positionX) {
-    pan.positionX.value = x * 2; pan.positionY.value = 0; pan.positionZ.value = -1;
-  } else { pan.setPosition(x * 2, 0, -1); }
+  setPanX(pan, x, false);
 
   osc.connect(lp); lp.connect(env); env.connect(pan); pan.connect(master);
+
+  if (voiceKey) {
+    voiceChannels.set(voiceKey, { groupName, groupDef: g, osc, lp, env, pan });
+    osc.onended = () => {
+      if (voiceChannels.get(voiceKey)?.osc === osc) voiceChannels.delete(voiceKey);
+    };
+  }
+
   osc.start(t);
-  osc.stop(t + a + d + 0.05);
+  osc.stop(t + a + d + 0.15);
+}
+
+/* ============================================================
+   Tracciamento oggetti tra fotogrammi (distanza tra i centri)
+   ============================================================ */
+let nextTrackId = 1;
+let trackedObjects = []; // { id, cls, group, x, y, area, cx, cy, missedFrames, lastSeenMs }
+
+function trackObjects(detections, nowMs) {
+  const usedTrackIds = new Set();
+
+  // Prima associa le nuove rilevazioni alle tracce esistenti della stessa classe con centro piu' vicino
+  for (const det of detections) {
+    let bestTrack = null;
+    let bestDist = Infinity;
+
+    for (const tr of trackedObjects) {
+      if (usedTrackIds.has(tr.id)) continue;
+      if (tr.cls !== det.cls) continue;
+      const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
+      if (dist <= CONFIG.maxCenterDist && dist < bestDist) {
+        bestDist = dist;
+        bestTrack = tr;
+      }
+    }
+
+    if (bestTrack) {
+      usedTrackIds.add(bestTrack.id);
+      bestTrack.x = det.x;
+      bestTrack.y = det.y;
+      bestTrack.area = det.area;
+      bestTrack.cx = det.cx;
+      bestTrack.cy = det.cy;
+      bestTrack.missedFrames = 0;
+      bestTrack.lastSeenMs = nowMs;
+      const near = Math.min(1, bestTrack.area / CONFIG.nearAreaFull);
+      updateVoiceSmooth(bestTrack.id, bestTrack.x, near, bestTrack.y);
+    } else {
+      trackedObjects.push({
+        id: nextTrackId++,
+        cls: det.cls,
+        group: det.group,
+        x: det.x,
+        y: det.y,
+        area: det.area,
+        cx: det.cx,
+        cy: det.cy,
+        missedFrames: 0,
+        lastSeenMs: nowMs
+      });
+    }
+  }
+
+  // Aggiorna le tracce non rilevate in questo fotogramma: spariscono solo dopo maxMissingFrames (6)
+  const kept = [];
+  for (const tr of trackedObjects) {
+    if (usedTrackIds.has(tr.id)) {
+      kept.push(tr);
+    } else {
+      tr.missedFrames += 1;
+      if (tr.missedFrames <= CONFIG.maxMissingFrames) {
+        kept.push(tr);
+      } else {
+        nextPulseAt.delete(tr.id);
+        const ch = voiceChannels.get(tr.id);
+        if (ch && ctx) {
+          try {
+            ch.env.gain.setTargetAtTime(0.0001, ctx.currentTime, CONFIG.smoothTimeSec);
+          } catch (e) {}
+        }
+        voiceChannels.delete(tr.id);
+      }
+    }
+  }
+
+  trackedObjects = kept;
+
+  // Ordina per vicinanza (area maggiore = piu' vicino) e limita a maxVoices
+  return trackedObjects
+    .slice()
+    .sort((a, b) => b.area - a.area)
+    .slice(0, CONFIG.maxVoices);
 }
 
 /* ============================================================
    Rilevazione dalla fotocamera
    ============================================================ */
-let model = null, running = false, lastDetections = [];
-const nextPulseAt = new Map(); // chiave voce -> prossimo istante (ms)
+let model = null, running = false, activeVoices = [];
+const nextPulseAt = new Map(); // track.id -> prossimo istante (ms)
 
 async function startCamera() {
   const video = $('video');
@@ -232,22 +368,27 @@ async function detectLoop() {
     try {
       if (video.readyState >= 2 && !document.hidden) {
         const preds = await model.detect(video);
-        const W = video.videoWidth, H = video.videoHeight;
-        lastDetections = preds
+        const W = video.videoWidth || 1, H = video.videoHeight || 1;
+        const rawDetections = preds
           .filter(p => p.score >= CONFIG.minScore && CLASS_TO_GROUP[p.class])
           .map(p => {
             const [bx, by, bw, bh] = p.bbox;
+            const cxNorm = (bx + bw / 2) / W; // 0..1 sinistra -> destra
+            const cyNorm = (by + bh / 2) / H; // 0..1 alto -> basso
             return {
-              cls: p.class, group: CLASS_TO_GROUP[p.class],
-              x: ((bx + bw / 2) / W) * 2 - 1,              // -1 sinistra .. 1 destra
-              y: 1 - (by + bh / 2) / H,                    // 1 = in alto
+              cls: p.class,
+              group: CLASS_TO_GROUP[p.class],
+              x: cxNorm * 2 - 1,              // -1 sinistra .. 1 destra
+              y: 1 - cyNorm,                  // 1 = in alto
+              cx: cxNorm,
+              cy: cyNorm,
               area: (bw * bh) / (W * H)
             };
-          })
-          .sort((a, b) => b.area - a.area)
-          .slice(0, CONFIG.maxVoices);
-        dbg.n = lastDetections.length;
-        dbg.group = [...new Set(lastDetections.map(d => d.group))].join(',') || '-';
+          });
+
+        activeVoices = trackObjects(rawDetections, performance.now());
+        dbg.n = activeVoices.length;
+        dbg.group = [...new Set(activeVoices.map(d => d.group))].join(',') || '-';
         dbg.detectMs = performance.now() - t0;
         const now = performance.now();
         dbg.fps = 1000 / Math.max(1, now - last); last = now;
@@ -263,15 +404,14 @@ async function detectLoop() {
 setInterval(() => {
   if (!running || !ctx) return;
   const now = performance.now();
-  lastDetections.forEach((d, i) => {
-    const key = d.cls + '#' + i;
+  activeVoices.forEach(d => {
     const near = Math.min(1, d.area / CONFIG.nearAreaFull);
     const base = CONFIG.maxIntervalMs - near * (CONFIG.maxIntervalMs - CONFIG.minIntervalMs);
     const interval = base * (PULSE_MULT[CONFIG.groups[d.group].pulse] || 1);
-    const due = nextPulseAt.get(key) || 0;
+    const due = nextPulseAt.get(d.id) || 0;
     if (now >= due) {
-      playPulse(d.group, d.x, near, d.y);
-      nextPulseAt.set(key, now + interval);
+      playPulse(d.group, d.x, near, d.y, d.id);
+      nextPulseAt.set(d.id, now + interval);
     }
   });
 }, 40);
