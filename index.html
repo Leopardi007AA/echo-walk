@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Echo Walk v0.5</title>
+<title>Echo Walk v1.0</title>
 <style>
   /* Alto contrasto: nero, giallo, bianco */
   html, body { margin:0; height:100%; background:#000; color:#fff; font-family:system-ui,sans-serif; font-size:24px; }
@@ -11,12 +11,15 @@
   h1 { margin:8px 12px; font-size:28px; color:#FFD400; }
   #warn { margin:0 12px 8px; font-size:24px; }
   button { font-size:28px; font-weight:700; border:4px solid #FFD400; border-radius:12px;
-           background:#000; color:#FFD400; min-height:64px; padding:12px; }
+           background:#000; color:#FFD400; min-height:64px; padding:12px; cursor:pointer; }
   button:focus-visible { outline:6px solid #fff; }
   #startBtn { flex:1; margin:12px; min-height:40vh; background:#FFD400; color:#000; }
-  #app { display:none; flex:1; flex-direction:column; }
-  video { width:100%; max-height:40vh; object-fit:cover; background:#111; }
-  #status { margin:8px 12px; min-height:2em; }
+  #app { display:none; flex:1; flex-direction:column; min-height:0; }
+  video { width:100%; max-height:24vh; object-fit:cover; background:#111; }
+  #status { margin:6px 12px; min-height:1.6em; }
+  .split-controls { flex:1; display:flex; flex-direction:column; gap:10px; padding:0 12px 12px; min-height:0; }
+  #toggleBtn { flex:1; min-height:64px; background:#FFD400; color:#000; }
+  #speakBtn { flex:1; min-height:64px; background:#000; color:#FFD400; }
   #debug { display:none; position:fixed; left:0; right:0; bottom:0; background:rgba(0,0,0,.85);
            color:#0f0; font:14px monospace; padding:6px; white-space:pre-wrap; max-height:40vh; overflow:auto; z-index:9; }
   #lab { display:none; padding:12px; }
@@ -30,11 +33,15 @@
 <h1>Echo Walk</h1>
 <p id="warn">Prototipo sperimentale: non sostituisce bastone o cane guida.</p>
 
-<button id="startBtn" aria-label="Avvia / Start">Avvia / Start</button>
+<button id="startBtn" aria-label="Avvia fotocamera e audio di Echo Walk">Avvia / Start</button>
 
 <div id="app">
   <video id="video" playsinline muted autoplay></video>
   <div id="status" role="status" aria-live="polite"></div>
+  <div class="split-controls">
+    <button id="toggleBtn" type="button" aria-label="Ascolta o metti in pausa il rilevamento e l'audio" aria-pressed="false">Ascolta / Pausa</button>
+    <button id="speakBtn" type="button" aria-label="Dimmi cosa c'è: pronuncia a voce i tre oggetti più vicini">Dimmi cosa c'è</button>
+  </div>
 </div>
 
 <div id="lab">
@@ -57,11 +64,14 @@
 const CONFIG = {
   minScore: 0.55,        // soglia di confidenza del modello
   detectEveryMs: 200,    // ogni quanto rilevare
-  maxVoices: 8,          // v0.5: 8, v1.0: 3
+  maxVoices: 3,          // v0.5: 8, v1.0: 3
+  hysteresisFactor: 1.2, // un nuovo oggetto deve essere almeno il 20% piu' grande per sostituirne uno attivo
   pentatonic: true,      // false = suono libero (per confronto nei test)
   minIntervalMs: 150,    // impulsi piu' frequenti (oggetto vicinissimo)
   maxIntervalMs: 900,    // impulsi piu' lenti (oggetto lontano)
   nearAreaFull: 0.35,    // frazione di fotogramma = "vicinissimo"
+  veryNearArea: 0.22,    // soglia area "molto vicino" per la sintesi vocale
+  nearArea: 0.06,        // soglia area "vicino" per la sintesi vocale
   masterGain: 0.8,
   maxMissingFrames: 6,   // sparisce dopo 6 fotogrammi consecutivi senza rilevazione
   maxCenterDist: 0.35,   // distanza max normalizzata (0..1) tra centri per associare lo stesso oggetto
@@ -87,7 +97,7 @@ const CLASS_TO_GROUP = {};
 for (const [g, def] of Object.entries(CONFIG.groups)) def.classes.forEach(c => CLASS_TO_GROUP[c] = g);
 
 /* ============================================================
-   Utility: errori, debug, stato
+   Utility: errori, debug, stato e sintesi vocale
    ============================================================ */
 const params = new URLSearchParams(location.search);
 const DEBUG = params.get('debug') === '1';
@@ -95,6 +105,115 @@ const LAB = params.get('lab') === '1';
 const $ = id => document.getElementById(id);
 const errors = [];
 const dbg = { fps:0, n:0, group:'-', detectMs:0 };
+
+const SPEECH_LABELS = {
+  it: {
+    langTag: 'it-IT',
+    nothing: 'Nessun oggetto rilevato',
+    left: 'a sinistra',
+    center: 'davanti',
+    right: 'a destra',
+    veryNear: 'molto vicino',
+    near: 'vicino',
+    far: 'lontano',
+    classes: {
+      person: 'Persona',
+      chair: 'Sedia',
+      couch: 'Divano',
+      bench: 'Panchina',
+      bed: 'Letto',
+      'dining table': 'Tavolo',
+      tv: 'Schermo',
+      laptop: 'Computer portatile',
+      cup: 'Tazza',
+      bottle: 'Bottiglia',
+      'cell phone': 'Telefono',
+      book: 'Libro',
+      'wine glass': 'Bicchiere',
+      'potted plant': 'Pianta',
+      dog: 'Cane',
+      cat: 'Gatto',
+      bicycle: 'Bicicletta',
+      car: 'Auto',
+      motorcycle: 'Moto',
+      bus: 'Autobus',
+      truck: 'Camion'
+    }
+  },
+  en: {
+    langTag: 'en-US',
+    nothing: 'No objects detected',
+    left: 'on the left',
+    center: 'ahead',
+    right: 'on the right',
+    veryNear: 'very close',
+    near: 'nearby',
+    far: 'far',
+    classes: {
+      person: 'Person',
+      chair: 'Chair',
+      couch: 'Couch',
+      bench: 'Bench',
+      bed: 'Bed',
+      'dining table': 'Table',
+      tv: 'Screen',
+      laptop: 'Laptop',
+      cup: 'Cup',
+      bottle: 'Bottle',
+      'cell phone': 'Phone',
+      book: 'Book',
+      'wine glass': 'Glass',
+      'potted plant': 'Plant',
+      dog: 'Dog',
+      cat: 'Cat',
+      bicycle: 'Bicycle',
+      car: 'Car',
+      motorcycle: 'Motorcycle',
+      bus: 'Bus',
+      truck: 'Truck'
+    }
+  }
+};
+
+function getSpeechLocale() {
+  const navLang = (navigator.language || 'it-IT').toLowerCase();
+  return navLang.startsWith('en') ? 'en' : 'it';
+}
+
+function pickVoice(langTag) {
+  if (!('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices || !voices.length) return null;
+  const prefix = langTag.slice(0, 2).toLowerCase();
+  return voices.find(v => v.lang && v.lang.toLowerCase() === langTag.toLowerCase())
+    || voices.find(v => v.lang && v.lang.toLowerCase().startsWith(prefix))
+    || null;
+}
+
+function speakText(text) {
+  if (!text) return;
+  if (!('speechSynthesis' in window)) {
+    say(text);
+    return;
+  }
+  try {
+    const locKey = getSpeechLocale();
+    const loc = SPEECH_LABELS[locKey];
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = loc.langTag;
+    const voice = pickVoice(loc.langTag);
+    if (voice) utter.voice = voice;
+    utter.onerror = ev => {
+      if (ev && ev.error && ev.error !== 'interrupted' && ev.error !== 'canceled') {
+        logError('Speech: ' + ev.error);
+      }
+    };
+    window.speechSynthesis.speak(utter);
+  } catch (e) {
+    logError(e);
+  }
+}
 
 function logError(e) {
   const msg = (e && e.message) ? e.message : String(e);
@@ -114,7 +233,7 @@ function renderDebug() {
   d.textContent =
     'FPS rilevazione: ' + dbg.fps.toFixed(1) + '  (' + dbg.detectMs.toFixed(0) + ' ms)\n' +
     'Oggetti: ' + dbg.n + '  Gruppi attivi: ' + dbg.group + '\n' +
-    'Quantizzazione pentatonica: ' + (CONFIG.pentatonic ? 'ON' : 'OFF (suono libero)') + '\n' +
+    'Voci max: ' + CONFIG.maxVoices + '  Pentatonica: ' + (CONFIG.pentatonic ? 'ON' : 'OFF (suono libero)') + '\n' +
     'Dispositivo: ' + navigator.userAgent.slice(0, 90) + '\n' +
     'Ultimi errori:\n' + (errors.join('\n') || '-');
 }
@@ -123,7 +242,6 @@ function renderDebug() {
    Motore audio (Web Audio) con smussamento setTargetAtTime
    ============================================================ */
 let ctx = null, master = null;
-// tiene traccia del canale audio attivo per ogni ID tracciato (o chiave lab)
 const voiceChannels = new Map();
 
 function ensureAudio() {
@@ -167,7 +285,6 @@ function setPanX(pan, x, smooth) {
   }
 }
 
-// Aggiorna in modo continuo e smussato un canale gia' attivo (es. quando l'oggetto si muove tra due impulsi)
 function updateVoiceSmooth(voiceKey, x, near, y) {
   if (!ctx) return;
   const ch = voiceChannels.get(voiceKey);
@@ -176,8 +293,6 @@ function updateVoiceSmooth(voiceKey, x, near, y) {
   const freq = noteFreq(ch.groupDef.baseNote, y);
   ch.osc.frequency.setTargetAtTime(freq, t, CONFIG.smoothTimeSec);
   setPanX(ch.pan, x, true);
-  const peak = 0.12 + 0.88 * near;
-  ch.peak = peak;
 }
 
 // x: -1..1, near: 0..1, y: 0..1 (1 = in alto nel fotogramma); voiceKey opzionale per smussare sul tracciamento
@@ -192,7 +307,6 @@ function playPulse(groupName, x, near, y, voiceKey = null) {
   const d = g.decayMs / 1000;
   const tc = CONFIG.smoothTimeSec;
 
-  // Se esiste gia' un canale per questo oggetto tracciato, smussa frequenza, panning e guadagno senza scatto
   const existing = voiceKey ? voiceChannels.get(voiceKey) : null;
   if (existing && existing.groupName === groupName && existing.osc && existing.env && existing.pan) {
     existing.osc.frequency.setTargetAtTime(freq, t, tc);
@@ -236,15 +350,46 @@ function playPulse(groupName, x, near, y, voiceKey = null) {
 }
 
 /* ============================================================
-   Tracciamento oggetti tra fotogrammi (distanza tra i centri)
+   Tracciamento oggetti + selezione top voci con isteresi (20%)
    ============================================================ */
 let nextTrackId = 1;
-let trackedObjects = []; // { id, cls, group, x, y, area, cx, cy, missedFrames, lastSeenMs }
+let trackedObjects = [];
+let prevSelectedIds = [];
+
+function selectVoicesWithHysteresis(candidates, maxCount, factor) {
+  const sorted = candidates.slice().sort((a, b) => b.area - a.area);
+  if (sorted.length <= maxCount) return sorted;
+
+  const selected = [];
+  const chosenIds = new Set();
+
+  // Mantieni gli oggetti gia' attivi finche' la loro area non e' superata da un candidato almeno del 20% piu' grande
+  for (const prevId of prevSelectedIds) {
+    if (selected.length >= maxCount) break;
+    const current = sorted.find(c => c.id === prevId);
+    if (!current) continue;
+    const challenger = sorted.find(c => !chosenIds.has(c.id) && c.id !== current.id);
+    if (challenger && challenger.area > current.area * factor) {
+      continue; // sostituito da un oggetto significativamente piu' grande
+    }
+    selected.push(current);
+    chosenIds.add(current.id);
+  }
+
+  // Riempi gli slot liberi con i candidati ad area maggiore
+  for (const cand of sorted) {
+    if (selected.length >= maxCount) break;
+    if (chosenIds.has(cand.id)) continue;
+    selected.push(cand);
+    chosenIds.add(cand.id);
+  }
+
+  return selected.sort((a, b) => b.area - a.area);
+}
 
 function trackObjects(detections, nowMs) {
   const usedTrackIds = new Set();
 
-  // Prima associa le nuove rilevazioni alle tracce esistenti della stessa classe con centro piu' vicino
   for (const det of detections) {
     let bestTrack = null;
     let bestDist = Infinity;
@@ -286,7 +431,6 @@ function trackObjects(detections, nowMs) {
     }
   }
 
-  // Aggiorna le tracce non rilevate in questo fotogramma: spariscono solo dopo maxMissingFrames (6)
   const kept = [];
   for (const tr of trackedObjects) {
     if (usedTrackIds.has(tr.id)) {
@@ -299,9 +443,7 @@ function trackObjects(detections, nowMs) {
         nextPulseAt.delete(tr.id);
         const ch = voiceChannels.get(tr.id);
         if (ch && ctx) {
-          try {
-            ch.env.gain.setTargetAtTime(0.0001, ctx.currentTime, CONFIG.smoothTimeSec);
-          } catch (e) {}
+          try { ch.env.gain.setTargetAtTime(0.0001, ctx.currentTime, CONFIG.smoothTimeSec); } catch (e) {}
         }
         voiceChannels.delete(tr.id);
       }
@@ -310,18 +452,43 @@ function trackObjects(detections, nowMs) {
 
   trackedObjects = kept;
 
-  // Ordina per vicinanza (area maggiore = piu' vicino) e limita a maxVoices
-  return trackedObjects
-    .slice()
-    .sort((a, b) => b.area - a.area)
-    .slice(0, CONFIG.maxVoices);
+  const chosen = selectVoicesWithHysteresis(trackedObjects, CONFIG.maxVoices, CONFIG.hysteresisFactor);
+  prevSelectedIds = chosen.map(item => item.id);
+  return chosen;
+}
+
+function describeClosestObjects() {
+  const loc = SPEECH_LABELS[getSpeechLocale()];
+  const top3 = activeVoices.slice(0, 3);
+  if (!top3.length) {
+    say(loc.nothing);
+    speakText(loc.nothing);
+    return;
+  }
+
+  const phrases = top3.map(obj => {
+    const name = loc.classes[obj.cls] || obj.cls;
+    let dir = loc.center;
+    if (obj.x < -0.25) dir = loc.left;
+    else if (obj.x > 0.25) dir = loc.right;
+
+    let dist = loc.far;
+    if (obj.area >= CONFIG.veryNearArea) dist = loc.veryNear;
+    else if (obj.area >= CONFIG.nearArea) dist = loc.near;
+
+    return name + ', ' + dir + ', ' + dist;
+  });
+
+  const sentence = phrases.join('. ') + '.';
+  say(sentence);
+  speakText(sentence);
 }
 
 /* ============================================================
    Rilevazione dalla fotocamera
    ============================================================ */
-let model = null, running = false, activeVoices = [];
-const nextPulseAt = new Map(); // track.id -> prossimo istante (ms)
+let model = null, running = false, paused = false, activeVoices = [];
+const nextPulseAt = new Map();
 
 async function startCamera() {
   const video = $('video');
@@ -366,20 +533,20 @@ async function detectLoop() {
   while (running) {
     const t0 = performance.now();
     try {
-      if (video.readyState >= 2 && !document.hidden) {
+      if (!paused && video.readyState >= 2 && !document.hidden) {
         const preds = await model.detect(video);
         const W = video.videoWidth || 1, H = video.videoHeight || 1;
         const rawDetections = preds
           .filter(p => p.score >= CONFIG.minScore && CLASS_TO_GROUP[p.class])
           .map(p => {
             const [bx, by, bw, bh] = p.bbox;
-            const cxNorm = (bx + bw / 2) / W; // 0..1 sinistra -> destra
-            const cyNorm = (by + bh / 2) / H; // 0..1 alto -> basso
+            const cxNorm = (bx + bw / 2) / W;
+            const cyNorm = (by + bh / 2) / H;
             return {
               cls: p.class,
               group: CLASS_TO_GROUP[p.class],
-              x: cxNorm * 2 - 1,              // -1 sinistra .. 1 destra
-              y: 1 - cyNorm,                  // 1 = in alto
+              x: cxNorm * 2 - 1,
+              y: 1 - cyNorm,
               cx: cxNorm,
               cy: cyNorm,
               area: (bw * bh) / (W * H)
@@ -402,7 +569,7 @@ async function detectLoop() {
 
 // scheduler degli impulsi: un controllo ogni 40 ms
 setInterval(() => {
-  if (!running || !ctx) return;
+  if (!running || paused || !ctx || ctx.state !== 'running') return;
   const now = performance.now();
   activeVoices.forEach(d => {
     const near = Math.min(1, d.area / CONFIG.nearAreaFull);
@@ -417,14 +584,42 @@ setInterval(() => {
 }, 40);
 
 /* ============================================================
-   Avvio
+   Avvio e controlli principali
    ============================================================ */
 $('startBtn').addEventListener('click', async () => {
   ensureAudio(); // dopo il tocco: regola iOS
+  paused = false;
+  $('toggleBtn').setAttribute('aria-pressed', 'false');
+  $('toggleBtn').textContent = 'Ascolta / Pausa';
   $('startBtn').style.display = 'none';
   $('app').style.display = 'flex';
   try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (e) {}
   if (await startCamera() && await loadModel()) detectLoop();
+});
+
+$('toggleBtn').addEventListener('click', async () => {
+  ensureAudio();
+  paused = !paused;
+  $('toggleBtn').setAttribute('aria-pressed', paused ? 'true' : 'false');
+  if (paused) {
+    $('toggleBtn').textContent = 'Riprendi / Ascolta';
+    say('In pausa');
+    if (ctx && ctx.state === 'running') {
+      try { await ctx.suspend(); } catch (e) { logError(e); }
+    }
+  } else {
+    $('toggleBtn').textContent = 'Ascolta / Pausa';
+    say('In ascolto');
+    if (ctx && ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (e) { logError(e); }
+    }
+    if (!running && model) detectLoop();
+  }
+});
+
+$('speakBtn').addEventListener('click', () => {
+  ensureAudio();
+  describeClosestObjects();
 });
 
 /* ============================================================
