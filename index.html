@@ -19,9 +19,15 @@
   #settingsPanel.open { display:block; }
   #settingsPanel p { margin:0 0 8px; font-size:24px; }
   #settingsPanel button { width:100%; margin-top:6px; font-size:24px; }
-  #startBtn { flex:1; margin:12px; min-width:64px; min-height:64px; font-size:28px; background:#FFD400; color:#000; }
+  .start-controls { flex:1; display:flex; flex-direction:column; gap:10px; padding:0 12px 12px; min-height:0; }
+  #startBtn { flex:1; min-width:64px; min-height:64px; font-size:28px; background:#FFD400; color:#000; }
+  #demoBtn { flex:1; min-width:64px; min-height:64px; font-size:28px; background:#000; color:#FFD400; }
   #app { display:none; flex:1; flex-direction:column; min-height:0; }
-  video { width:100%; max-height:20vh; object-fit:cover; background:#111; }
+  #simBadge { display:none; margin:0 12px 6px; padding:6px 10px; border:4px solid #FFD400; border-radius:8px;
+              background:#FFD400; color:#000; font-size:24px; font-weight:700; }
+  #simBadge.visible { display:block; }
+  video, #simCanvas { width:100%; max-height:24vh; object-fit:cover; background:#111; }
+  #simCanvas { display:none; }
   #status { margin:6px 12px; min-height:1.5em; font-size:24px; color:#fff; }
   .split-controls { flex:1; display:flex; flex-direction:column; gap:10px; padding:0 12px 12px; min-height:0; }
   #toggleBtn { flex:1; min-width:64px; min-height:64px; font-size:28px; background:#FFD400; color:#000; }
@@ -49,10 +55,15 @@
   <button id="closeSettingsBtn" type="button" aria-label="Chiudi impostazioni">Chiudi impostazioni</button>
 </section>
 
-<button id="startBtn" type="button" aria-label="Avvia fotocamera e audio di Echo Walk">Avvia / Start</button>
+<div class="start-controls" id="startControls">
+  <button id="startBtn" type="button" aria-label="Avvia fotocamera e audio di Echo Walk">Avvia / Start</button>
+  <button id="demoBtn" type="button" aria-label="Avvia demo senza camera con scena simulata">Demo senza camera / No-camera demo</button>
+</div>
 
 <div id="app">
+  <div id="simBadge" role="note" aria-label="Scena simulata">Scena simulata</div>
   <video id="video" playsinline muted autoplay></video>
+  <canvas id="simCanvas" width="640" height="360" aria-label="Scena simulata con oggetti in movimento"></canvas>
   <div id="status" role="status" aria-live="polite"></div>
   <div class="split-controls">
     <button id="toggleBtn" type="button" aria-label="Ascolta o metti in pausa il rilevamento e l'audio" aria-pressed="false">Ascolta / Pausa</button>
@@ -92,6 +103,7 @@ const CONFIG = {
   maxMissingFrames: 6,   // sparisce dopo 6 fotogrammi consecutivi senza rilevazione
   maxCenterDist: 0.35,   // distanza max normalizzata (0..1) tra centri per associare lo stesso oggetto
   smoothTimeSec: 0.08,   // costante di tempo (s) per setTargetAtTime su volume, panning e altezza
+  demoCycleMs: 40000,    // durata del ciclo della scena simulata (40 secondi)
   // Valori INIZIALI provvisori: C li sostituira' con la sua tabella 3.2
   groups: {
     PERSONE:  { classes:['person'], wave:'triangle', baseNote:'C3', attackMs:80, decayMs:400, lowpass:900,  pulse:'slow'  },
@@ -126,6 +138,7 @@ const SPEECH_LABELS = {
   it: {
     langTag: 'it-IT',
     intro: 'Echo Walk rileva oggetti con la fotocamera e usa suoni spaziali per indicarne posizione e distanza. Prototipo sperimentale, non sostituisce bastone o cane guida.',
+    demoStarted: 'Scena simulata avviata. Prototipo sperimentale, non sostituisce bastone o cane guida.',
     nothing: 'Nessun oggetto rilevato',
     left: 'a sinistra',
     center: 'davanti',
@@ -160,6 +173,7 @@ const SPEECH_LABELS = {
   en: {
     langTag: 'en-US',
     intro: 'Echo Walk detects objects with the camera and uses spatial sound to indicate direction and distance. Experimental prototype, does not replace a cane or guide dog.',
+    demoStarted: 'Simulated scene started. Experimental prototype, does not replace a cane or guide dog.',
     nothing: 'No objects detected',
     left: 'on the left',
     center: 'ahead',
@@ -256,7 +270,8 @@ function renderDebug() {
   d.textContent =
     'FPS rilevazione: ' + dbg.fps.toFixed(1) + '  (' + dbg.detectMs.toFixed(0) + ' ms)\n' +
     'Oggetti: ' + dbg.n + '  Gruppi attivi: ' + dbg.group + '\n' +
-    'Voci max: ' + CONFIG.maxVoices + '  Pentatonica: ' + (CONFIG.pentatonic ? 'ON' : 'OFF (suono libero)') + '\n' +
+    'Modalita: ' + (demoMode ? 'DEMO SENZA CAMERA' : 'CAMERA') + '  Voci max: ' + CONFIG.maxVoices + '\n' +
+    'Pentatonica: ' + (CONFIG.pentatonic ? 'ON' : 'OFF (suono libero)') + '\n' +
     'Dispositivo: ' + navigator.userAgent.slice(0, 90) + '\n' +
     'Ultimi errori:\n' + (errors.join('\n') || '-');
 }
@@ -512,7 +527,134 @@ function describeClosestObjects() {
 }
 
 /* ============================================================
-   Rilevazione dalla fotocamera
+   Demo senza camera: scena simulata su canvas (ciclo 40s)
+   ============================================================ */
+let demoMode = false;
+let demoStartMs = 0;
+
+function getSimulatedDetections(elapsedMs) {
+  const cycle = CONFIG.demoCycleMs;
+  const p = (elapsedMs % cycle) / cycle; // 0..1 nell'arco di 40 secondi
+
+  // Fase 1 (0..0.5, primi 20s): persona che attraversa da sinistra a destra e sedia davanti;
+  // Fase 2 (0.5..1, secondi 20s): pianta a sinistra, bottiglia vicina e schermo in alto a destra.
+  const boxes = [];
+  if (p < 0.5) {
+    const sub = p / 0.5; // 0..1
+    const personCx = 0.18 + sub * 0.64;
+    const personCy = 0.52;
+    const personW = 0.16 + Math.sin(sub * Math.PI) * 0.08;
+    const personH = 0.58 + Math.sin(sub * Math.PI) * 0.12;
+    boxes.push({
+      cls: 'person',
+      label: 'person',
+      cx: personCx,
+      cy: personCy,
+      w: personW,
+      h: personH
+    });
+    boxes.push({
+      cls: 'chair',
+      label: 'chair',
+      cx: 0.52,
+      cy: 0.66,
+      w: 0.22,
+      h: 0.28
+    });
+    if (sub > 0.25 && sub < 0.85) {
+      boxes.push({
+        cls: 'cup',
+        label: 'cup',
+        cx: 0.34,
+        cy: 0.72,
+        w: 0.10,
+        h: 0.14
+      });
+    }
+  } else {
+    const sub = (p - 0.5) / 0.5; // 0..1
+    boxes.push({
+      cls: 'potted plant',
+      label: 'potted plant',
+      cx: 0.22,
+      cy: 0.56,
+      w: 0.18,
+      h: 0.34
+    });
+    boxes.push({
+      cls: 'bottle',
+      label: 'bottle',
+      cx: 0.55 - sub * 0.12,
+      cy: 0.74,
+      w: 0.14 + sub * 0.14,
+      h: 0.26 + sub * 0.14
+    });
+    boxes.push({
+      cls: 'tv',
+      label: 'tv',
+      cx: 0.78,
+      cy: 0.30,
+      w: 0.24,
+      h: 0.22
+    });
+  }
+
+  return boxes.map(b => {
+    const cx = Math.min(0.92, Math.max(0.08, b.cx));
+    const cy = Math.min(0.90, Math.max(0.10, b.cy));
+    return {
+      cls: b.cls,
+      label: b.label,
+      group: CLASS_TO_GROUP[b.cls],
+      x: cx * 2 - 1,
+      y: 1 - cy,
+      cx,
+      cy,
+      w: b.w,
+      h: b.h,
+      area: b.w * b.h
+    };
+  });
+}
+
+function drawSimulatedScene(simBoxes, elapsedMs) {
+  const canvas = $('simCanvas');
+  const g2d = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const sec = Math.floor(((elapsedMs % CONFIG.demoCycleMs) / 1000)) + 1;
+
+  g2d.fillStyle = '#000';
+  g2d.fillRect(0, 0, W, H);
+
+  g2d.strokeStyle = '#FFD400';
+  g2d.lineWidth = 2;
+  g2d.strokeRect(2, 2, W - 4, H - 4);
+
+  g2d.fillStyle = '#FFD400';
+  g2d.font = 'bold 18px system-ui, sans-serif';
+  g2d.fillText('Scena simulata (' + sec + 's / 40s)', 14, 24);
+
+  for (const item of simBoxes) {
+    const bw = item.w * W;
+    const bh = item.h * H;
+    const bx = item.cx * W - bw / 2;
+    const by = item.cy * H - bh / 2;
+
+    g2d.strokeStyle = '#FFD400';
+    g2d.lineWidth = 4;
+    g2d.strokeRect(bx, by, bw, bh);
+
+    g2d.fillStyle = '#FFD400';
+    g2d.fillRect(bx, Math.max(28, by - 26), Math.max(90, bw), 26);
+
+    g2d.fillStyle = '#000';
+    g2d.font = 'bold 16px system-ui, sans-serif';
+    g2d.fillText(item.label, bx + 6, Math.max(46, by - 8));
+  }
+}
+
+/* ============================================================
+   Rilevazione dalla fotocamera o da scena simulata
    ============================================================ */
 let model = null, running = false, paused = false, activeVoices = [];
 const nextPulseAt = new Map();
@@ -536,6 +678,7 @@ async function startCamera() {
 }
 
 async function loadModel() {
+  if (model) return true;
   say('Carico il modello, serve connessione la prima volta...');
   try {
     model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
@@ -554,40 +697,50 @@ async function loadModel() {
 }
 
 async function detectLoop() {
-  if (!model || running) return;
+  if (running) return;
+  if (!demoMode && !model) return;
   running = true;
   const video = $('video');
   let last = performance.now();
   while (running) {
     const t0 = performance.now();
     try {
-      if (!paused && video.readyState >= 2 && !document.hidden) {
-        const preds = await model.detect(video);
-        const W = video.videoWidth || 1, H = video.videoHeight || 1;
-        const rawDetections = preds
-          .filter(p => p.score >= CONFIG.minScore && CLASS_TO_GROUP[p.class])
-          .map(p => {
-            const [bx, by, bw, bh] = p.bbox;
-            const cxNorm = (bx + bw / 2) / W;
-            const cyNorm = (by + bh / 2) / H;
-            return {
-              cls: p.class,
-              group: CLASS_TO_GROUP[p.class],
-              x: cxNorm * 2 - 1,
-              y: 1 - cyNorm,
-              cx: cxNorm,
-              cy: cyNorm,
-              area: (bw * bh) / (W * H)
-            };
-          });
+      if (!paused && !document.hidden) {
+        let rawDetections = [];
+        if (demoMode) {
+          const elapsed = performance.now() - demoStartMs;
+          rawDetections = getSimulatedDetections(elapsed);
+          drawSimulatedScene(rawDetections, elapsed);
+        } else if (video.readyState >= 2) {
+          const preds = await model.detect(video);
+          const W = video.videoWidth || 1, H = video.videoHeight || 1;
+          rawDetections = preds
+            .filter(p => p.score >= CONFIG.minScore && CLASS_TO_GROUP[p.class])
+            .map(p => {
+              const [bx, by, bw, bh] = p.bbox;
+              const cxNorm = (bx + bw / 2) / W;
+              const cyNorm = (by + bh / 2) / H;
+              return {
+                cls: p.class,
+                group: CLASS_TO_GROUP[p.class],
+                x: cxNorm * 2 - 1,
+                y: 1 - cyNorm,
+                cx: cxNorm,
+                cy: cyNorm,
+                area: (bw * bh) / (W * H)
+              };
+            });
+        }
 
-        activeVoices = trackObjects(rawDetections, performance.now());
-        dbg.n = activeVoices.length;
-        dbg.group = [...new Set(activeVoices.map(d => d.group))].join(',') || '-';
-        dbg.detectMs = performance.now() - t0;
-        const now = performance.now();
-        dbg.fps = 1000 / Math.max(1, now - last); last = now;
-        renderDebug();
+        if (demoMode || video.readyState >= 2) {
+          activeVoices = trackObjects(rawDetections, performance.now());
+          dbg.n = activeVoices.length;
+          dbg.group = [...new Set(activeVoices.map(d => d.group))].join(',') || '-';
+          dbg.detectMs = performance.now() - t0;
+          const now = performance.now();
+          dbg.fps = 1000 / Math.max(1, now - last); last = now;
+          renderDebug();
+        }
       }
     } catch (e) { logError(e); }
     const wait = Math.max(0, CONFIG.detectEveryMs - (performance.now() - t0));
@@ -611,7 +764,7 @@ setInterval(() => {
 }, 40);
 
 /* ============================================================
-   Impostazioni accessibili, avvio e controlli principali
+   Impostazioni accessibili, avvio, demo e controlli principali
    ============================================================ */
 function setSettingsOpen(open) {
   const panel = $('settingsPanel');
@@ -639,18 +792,38 @@ $('repeatIntroBtn').addEventListener('click', () => {
   speakText(loc.intro);
 });
 
+function enterSessionUI(isDemo) {
+  demoMode = isDemo;
+  paused = false;
+  $('toggleBtn').setAttribute('aria-pressed', 'false');
+  $('toggleBtn').textContent = 'Ascolta / Pausa';
+  $('startControls').style.display = 'none';
+  $('app').style.display = 'flex';
+  $('simBadge').classList.toggle('visible', isDemo);
+  $('video').style.display = isDemo ? 'none' : 'block';
+  $('simCanvas').style.display = isDemo ? 'block' : 'none';
+}
+
 $('startBtn').addEventListener('click', async () => {
   setSettingsOpen(false);
   ensureAudio();
   const loc = SPEECH_LABELS[getSpeechLocale()];
   speakText(loc.intro);
-  paused = false;
-  $('toggleBtn').setAttribute('aria-pressed', 'false');
-  $('toggleBtn').textContent = 'Ascolta / Pausa';
-  $('startBtn').style.display = 'none';
-  $('app').style.display = 'flex';
+  enterSessionUI(false);
   try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (e) {}
   if (await startCamera() && await loadModel()) detectLoop();
+});
+
+$('demoBtn').addEventListener('click', async () => {
+  setSettingsOpen(false);
+  ensureAudio();
+  const loc = SPEECH_LABELS[getSpeechLocale()];
+  say('Scena simulata');
+  speakText(loc.demoStarted);
+  enterSessionUI(true);
+  demoStartMs = performance.now();
+  try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (e) {}
+  detectLoop();
 });
 
 $('toggleBtn').addEventListener('click', async () => {
@@ -659,19 +832,19 @@ $('toggleBtn').addEventListener('click', async () => {
   $('toggleBtn').setAttribute('aria-pressed', paused ? 'true' : 'false');
   if (paused) {
     $('toggleBtn').textContent = 'Riprendi / Ascolta';
-    say('In pausa');
+    say(demoMode ? 'Scena simulata · In pausa' : 'In pausa');
     updateAudioStatusLabel('in pausa');
     if (ctx && ctx.state === 'running') {
       try { await ctx.suspend(); } catch (e) { logError(e); }
     }
   } else {
     $('toggleBtn').textContent = 'Ascolta / Pausa';
-    say('In ascolto');
+    say(demoMode ? 'Scena simulata · In ascolto' : 'In ascolto');
     if (ctx && ctx.state === 'suspended') {
       try { await ctx.resume(); } catch (e) { logError(e); }
     }
     updateAudioStatusLabel('attivo');
-    if (!running && model) detectLoop();
+    if (!running && (demoMode || model)) detectLoop();
   }
 });
 
@@ -701,7 +874,7 @@ if (DEBUG) {
    Sound Lab (?lab=1): niente fotocamera
    ============================================================ */
 if (LAB) {
-  $('startBtn').style.display = 'none';
+  $('startControls').style.display = 'none';
   $('lab').style.display = 'block';
   const box = $('labButtons');
   const vals = () => [parseFloat($('labX').value), parseFloat($('labNear').value), parseFloat($('labY').value)];
